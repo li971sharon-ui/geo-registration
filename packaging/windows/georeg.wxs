@@ -1,0 +1,245 @@
+<!--
+  The georeg MSI (ADR 0007), built by packaging/windows/build.ps1 with WiX v6:
+
+    wix build georeg.wxs -ext WixToolset.Util.wixext -bindpath Bundle=<staged folder>
+              -d Version=<x.y.z> -o georeg.msi
+
+  Install on a coordinator (PostgreSQL, the API and its workers):
+
+    msiexec /i georeg.msi /qn ROOTS="work=\\server\share\work;dem=D:\dem"
+            SERVICEACCOUNT=EXAMPLE\svc-georeg SERVICEPASSWORD=...
+
+  or on a processing node that reaches the coordinator through the site's NGINX (an
+  OpenShift site's too, ADR 0018), with the worker token an administrator issued for this
+  machine (POST /admin/worker-tokens) copied to a folder only administrators can read:
+
+    msiexec /i georeg.msi /qn ROLE=worker COORDINATOR=https://georeg.example.org
+            WORKERTOKENFILE=C:\Users\admin\token.txt ROOTS="work=\\server\share\work"
+
+  CAFILE names the site's CA certificate when Windows does not trust it; with no ROOTS
+  (the share is out of reach) the worker fetches its inputs into a cache of CACHEGB GB.
+  "none" clears a choice the last install made: a worker moving from DSN to COORDINATOR
+  gives DSN=none (and back, COORDINATOR=none), one that now sees the share CACHEGB=none,
+  and CAFILE=none goes back to Windows' own trust store.
+
+  or against the coordinator's database, with the coordinator's secrets\db.txt copied to
+  a folder only administrators can read:
+
+    msiexec /i georeg.msi /qn ROLE=worker DSN=georeg@coordinator:55433/postgres
+            DBPASSWORDFILE=C:\Users\admin\db.txt ...
+
+  Sign-in (a coordinator): ADCONFIG names the Active Directory settings (a JSON file:
+  url, domain, base_dn, users_group, admins_group, optional ca_file), copied to
+  <data>\secrets\ad.json. The local administrator's password is set with
+  georeg admin-password "<data>\secrets\admin.hash". Behind the site's NGINX on another
+  server, which needs sign-in:
+
+    msiexec /i georeg.msi /qn ADCONFIG=C:\Users\admin\ad.json
+            PUBLICHOST=georeg.example.org TRUSTEDPROXY=10.0.0.5 ...
+
+  The coordinator then listens on the network, and a firewall rule lets the NGINX
+  servers alone reach its port. An upgrade keeps PUBLICHOST and TRUSTEDPROXY; give
+  TRUSTEDPROXY=none (PUBLICHOST=none) to go back to this machine only.
+
+  Before it finishes, the install checks what the service will use (georeg check): a
+  worker's COORDINATOR address and token, the GPU's driver, each of the ROOTS and the AD
+  settings, before anything changes. A failed check stops the install, naming what to
+  fix in the MSI log; CHECKS=warn installs anyway. Once installed, the findings are in
+  <data>\logs\install-check.txt. The checks run as SYSTEM: a share the service account
+  alone may read is checked as this computer's account.
+
+  AVEXCLUSIONS=1 adds the Microsoft Defender exclusions the Windows operations guide
+  recommends (this machine's data folders and a coordinator's postgres.exe, not the
+  shares), and an upgrade keeps it; 0 removes them once; by default Defender is left as
+  it is. Uninstalling removes the ones it added.
+  The site's antivirus policy (Group Policy, Intune) still decides.
+
+  With no SERVICEACCOUNT the services run as Network Service. The account's password
+  goes to Windows only (it is a hidden property: never logged, never written to a file).
+  The other choices are kept in HKLM\Software\georeg, so an upgrade (msiexec /i of a
+  newer MSI) keeps them; an AD account's SERVICEPASSWORD must be given again, because
+  the services are registered again.
+-->
+<?define DefenderRemove = "&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli defender-exclusions --remove --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot;" ?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="georeg" Manufacturer="georeg" Version="$(Version)" Scope="perMachine"
+           UpgradeCode="319e5ef6-31ae-4b7d-8a15-0666e755a339" Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer georeg is already installed."
+                  AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="$(Compression)" />
+
+    <Property Id="ROLE" Secure="yes" />
+    <Property Id="SERVICEACCOUNT" Secure="yes" />
+    <Property Id="SERVICEPASSWORD" Hidden="yes" Secure="yes" />
+    <Property Id="ROOTS" Secure="yes" />
+    <Property Id="PORT" Secure="yes" />
+    <Property Id="PGPORT" Secure="yes" />
+    <Property Id="DSN" Secure="yes" />
+    <Property Id="DBPASSWORDFILE" Secure="yes" />
+    <Property Id="ADCONFIG" Secure="yes" />
+    <Property Id="PUBLICHOST" Secure="yes" />
+    <Property Id="TRUSTEDPROXY" Secure="yes" />
+    <Property Id="COORDINATOR" Secure="yes" />
+    <Property Id="WORKERTOKENFILE" Secure="yes" />
+    <Property Id="CAFILE" Secure="yes" />
+    <Property Id="CACHEGB" Secure="yes" />
+    <Property Id="CHECKS" Secure="yes" />
+    <Property Id="AVEXCLUSIONS" Secure="yes" />
+    <!-- The last install's choices, used where this one gives none. -->
+    <Property Id="SAVED_ROLE"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Role" Type="raw" /></Property>
+    <Property Id="SAVED_ACCOUNT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="ServiceAccount" Type="raw" /></Property>
+    <Property Id="SAVED_ROOTS"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Roots" Type="raw" /></Property>
+    <Property Id="SAVED_PORT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Port" Type="raw" /></Property>
+    <Property Id="SAVED_PGPORT"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="PgPort" Type="raw" /></Property>
+    <Property Id="SAVED_DSN"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Dsn" Type="raw" /></Property>
+    <Property Id="SAVED_PUBLICHOST"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="PublicHost" Type="raw" /></Property>
+    <Property Id="SAVED_TRUSTEDPROXY"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="TrustedProxy" Type="raw" /></Property>
+    <Property Id="SAVED_COORDINATOR"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="Coordinator" Type="raw" /></Property>
+    <Property Id="SAVED_CACHEGB"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="CacheGb" Type="raw" /></Property>
+    <Property Id="SAVED_AVEXCLUSIONS"><RegistrySearch Root="HKLM" Key="Software\georeg" Name="AvExclusions" Type="raw" /></Property>
+    <SetProperty Id="ROLE" Action="RestoreROLE" Value="[SAVED_ROLE]" After="AppSearch" Sequence="both" Condition="NOT ROLE AND SAVED_ROLE" />
+    <SetProperty Id="SERVICEACCOUNT" Action="RestoreSERVICEACCOUNT" Value="[SAVED_ACCOUNT]" After="AppSearch" Sequence="both" Condition="NOT SERVICEACCOUNT AND SAVED_ACCOUNT" />
+    <SetProperty Id="ROOTS" Action="RestoreROOTS" Value="[SAVED_ROOTS]" After="AppSearch" Sequence="both" Condition="NOT ROOTS AND SAVED_ROOTS" />
+    <SetProperty Id="PORT" Action="RestorePORT" Value="[SAVED_PORT]" After="AppSearch" Sequence="both" Condition="NOT PORT AND SAVED_PORT" />
+    <SetProperty Id="PGPORT" Action="RestorePGPORT" Value="[SAVED_PGPORT]" After="AppSearch" Sequence="both" Condition="NOT PGPORT AND SAVED_PGPORT" />
+    <SetProperty Id="DSN" Action="RestoreDSN" Value="[SAVED_DSN]" After="AppSearch" Sequence="both" Condition="NOT DSN AND SAVED_DSN" />
+    <SetProperty Id="PUBLICHOST" Action="RestorePUBLICHOST" Value="[SAVED_PUBLICHOST]" After="AppSearch" Sequence="both" Condition="NOT PUBLICHOST AND SAVED_PUBLICHOST" />
+    <SetProperty Id="TRUSTEDPROXY" Action="RestoreTRUSTEDPROXY" Value="[SAVED_TRUSTEDPROXY]" After="AppSearch" Sequence="both" Condition="NOT TRUSTEDPROXY AND SAVED_TRUSTEDPROXY" />
+    <SetProperty Id="COORDINATOR" Action="RestoreCOORDINATOR" Value="[SAVED_COORDINATOR]" After="AppSearch" Sequence="both" Condition="NOT COORDINATOR AND SAVED_COORDINATOR" />
+    <SetProperty Id="CACHEGB" Action="RestoreCACHEGB" Value="[SAVED_CACHEGB]" After="AppSearch" Sequence="both" Condition="NOT CACHEGB AND SAVED_CACHEGB" />
+    <SetProperty Id="AVEXCLUSIONS" Action="RestoreAVEXCLUSIONS" Value="[SAVED_AVEXCLUSIONS]" After="AppSearch" Sequence="both" Condition="NOT AVEXCLUSIONS AND SAVED_AVEXCLUSIONS=&quot;1&quot;" />
+    <!-- Then the defaults. -->
+    <SetProperty Id="ROLE" Action="DefaultROLE" Value="coordinator" Before="LaunchConditions" Sequence="both" Condition="NOT ROLE" />
+    <SetProperty Id="SERVICEACCOUNT" Action="DefaultSERVICEACCOUNT" Value="NT AUTHORITY\NetworkService" Before="LaunchConditions" Sequence="both" Condition="NOT SERVICEACCOUNT" />
+    <SetProperty Id="PORT" Action="DefaultPORT" Value="8000" Before="LaunchConditions" Sequence="both" Condition="NOT PORT" />
+    <SetProperty Id="PGPORT" Action="DefaultPGPORT" Value="55433" Before="LaunchConditions" Sequence="both" Condition="NOT PGPORT" />
+
+    <Launch Condition="ROLE = &quot;coordinator&quot; OR ROLE = &quot;worker&quot;"
+            Message="ROLE must be coordinator or worker." />
+    <Launch Condition="Installed OR ROLE = &quot;coordinator&quot; OR (DSN AND DSN ~&lt;&gt; &quot;none&quot;) OR (COORDINATOR AND COORDINATOR ~&lt;&gt; &quot;none&quot;)"
+            Message="A worker needs COORDINATOR (https:// through the site's NGINX) or DSN (the coordinator's database, user@host:port/database)." />
+    <Launch Condition="Installed OR SERVICEPASSWORD OR SERVICEACCOUNT ~&lt;&lt; &quot;NT AUTHORITY\&quot; OR SERVICEACCOUNT ~= &quot;LocalSystem&quot;"
+            Message="SERVICEACCOUNT needs SERVICEPASSWORD (an upgrade too: the services are registered again)." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="georeg" />
+    </StandardDirectory>
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DATAFOLDER" Name="georeg">
+        <Directory Id="SERVICESFOLDER" Name="services" />
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Everything staged: Python and its packages, the weights, PostgreSQL, WinSW. -->
+    <ComponentGroup Id="Bundle" Directory="INSTALLFOLDER">
+      <Files Include="!(bindpath.Bundle)\**">
+        <Exclude Files="!(bindpath.Bundle)\pgsql\bin\pg_ctl.exe" />
+      </Files>
+    </ComponentGroup>
+
+    <!-- PostgreSQL, on this machine's own address only. -->
+    <Component Id="Postgres" Directory="INSTALLFOLDER" Subdirectory="pgsql\bin"
+               Condition="ROLE = &quot;coordinator&quot;">
+      <File Id="PgCtl" Source="!(bindpath.Bundle)\pgsql\bin\pg_ctl.exe" KeyPath="yes" />
+      <ServiceInstall Name="georeg-postgres" DisplayName="georeg PostgreSQL"
+                      Description="The georeg queue's database" Type="ownProcess"
+                      Start="auto" ErrorControl="normal"
+                      Account="[SERVICEACCOUNT]" Password="[SERVICEPASSWORD]"
+                      Arguments="runservice -N &quot;georeg-postgres&quot; -D &quot;[DATAFOLDER]pgdata&quot; -w -o &quot;-p [PGPORT] -c listen_addresses=127.0.0.1&quot;" />
+      <ServiceControl Id="PostgresControl" Name="georeg-postgres" Start="install"
+                      Stop="both" Remove="uninstall" Wait="yes" />
+    </Component>
+
+    <!-- The coordinator: the API, with this machine's workers in its process. -->
+    <Component Id="Coordinator" Directory="SERVICESFOLDER"
+               Condition="ROLE = &quot;coordinator&quot;">
+      <File Id="CoordinatorExe" Name="georeg-coordinator.exe"
+            Source="!(bindpath.Bundle)\winsw\WinSW-x64.exe" KeyPath="yes" />
+      <ServiceInstall Name="georeg-coordinator" DisplayName="georeg coordinator"
+                      Description="The georeg job API and its workers" Type="ownProcess"
+                      Start="auto" ErrorControl="normal"
+                      Account="[SERVICEACCOUNT]" Password="[SERVICEPASSWORD]">
+        <ServiceDependency Id="georeg-postgres" />
+      </ServiceInstall>
+      <ServiceControl Id="CoordinatorControl" Name="georeg-coordinator" Start="install"
+                      Stop="both" Remove="uninstall" Wait="yes" />
+    </Component>
+
+    <!-- A processing node: workers against the coordinator's queue. -->
+    <Component Id="Worker" Directory="SERVICESFOLDER" Condition="ROLE = &quot;worker&quot;">
+      <File Id="WorkerExe" Name="georeg-worker.exe"
+            Source="!(bindpath.Bundle)\winsw\WinSW-x64.exe" KeyPath="yes" />
+      <ServiceInstall Name="georeg-worker" DisplayName="georeg worker"
+                      Description="Runs georeg missions' tasks from the coordinator's queue"
+                      Type="ownProcess" Start="auto" ErrorControl="normal"
+                      Account="[SERVICEACCOUNT]" Password="[SERVICEPASSWORD]" />
+      <ServiceControl Id="WorkerControl" Name="georeg-worker" Start="install"
+                      Stop="both" Remove="uninstall" Wait="yes" />
+    </Component>
+
+    <!-- The choices, for the next upgrade (not the password). -->
+    <Component Id="Settings" Directory="INSTALLFOLDER" Guid="6a2f4f0e-5b0c-4b8e-9c2d-8f1d6f2b7a41">
+      <RegistryKey Root="HKLM" Key="Software\georeg">
+        <RegistryValue Name="Role" Type="string" Value="[ROLE]" KeyPath="yes" />
+        <RegistryValue Name="ServiceAccount" Type="string" Value="[SERVICEACCOUNT]" />
+        <RegistryValue Name="Roots" Type="string" Value="[ROOTS]" />
+        <RegistryValue Name="Port" Type="string" Value="[PORT]" />
+        <RegistryValue Name="PgPort" Type="string" Value="[PGPORT]" />
+        <RegistryValue Name="Dsn" Type="string" Value="[DSN]" />
+        <RegistryValue Name="PublicHost" Type="string" Value="[PUBLICHOST]" />
+        <RegistryValue Name="TrustedProxy" Type="string" Value="[TRUSTEDPROXY]" />
+        <RegistryValue Name="Coordinator" Type="string" Value="[COORDINATOR]" />
+        <RegistryValue Name="CacheGb" Type="string" Value="[CACHEGB]" />
+        <RegistryValue Name="AvExclusions" Type="string" Value="[AVEXCLUSIONS]" />
+      </RegistryKey>
+      <!-- The services' warnings and errors in the Application log (GEOREG_EVENT_LOG);
+           .NET's message file shows each event's own text. -->
+      <util:EventSource Name="georeg" Log="Application"
+                        EventMessageFile="[WindowsFolder]Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll" />
+    </Component>
+
+    <Feature Id="Main" Title="georeg">
+      <ComponentRef Id="Settings" />
+      <ComponentGroupRef Id="Bundle" />
+      <ComponentRef Id="Postgres" />
+      <ComponentRef Id="Coordinator" />
+      <ComponentRef Id="Worker" />
+    </Feature>
+
+    <!-- The set-up step (georeg.deploy.windows): the database, the folders' access and
+         the services' configuration, after the files are in and before the services
+         start. It runs as SYSTEM; the password is not passed to it. A value never ends
+         in a backslash before its closing quote (";" or " " follows, which the step
+         ignores), so a root such as D:\dem\ cannot swallow the arguments after it. -->
+    <SetProperty Id="GeoregSetup" Sequence="execute" Before="GeoregSetup"
+                 Value="&quot;[INSTALLFOLDER]python\python.exe&quot; -I -m georeg.cli setup-windows --home &quot;[INSTALLFOLDER].&quot; --data &quot;[DATAFOLDER].&quot; --role [ROLE] --account &quot;[SERVICEACCOUNT]&quot; --port [PORT] --pg-port [PGPORT] --dsn &quot;[DSN] &quot; --roots &quot;[ROOTS];&quot; --password-source &quot;[DBPASSWORDFILE] &quot; --ad-config &quot;[ADCONFIG] &quot; --public-hosts &quot;[PUBLICHOST];&quot; --trusted-proxies &quot;[TRUSTEDPROXY];&quot; --coordinators &quot;[COORDINATOR];&quot; --token-source &quot;[WORKERTOKENFILE] &quot; --ca-source &quot;[CAFILE] &quot; --cache-gb &quot;[CACHEGB] &quot; --checks &quot;[CHECKS] &quot; --av-exclusions &quot;[AVEXCLUSIONS] &quot;" />
+    <CustomAction Id="GeoregSetup" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <!-- Uninstalled: the firewall rule for the site's NGINX goes too (none: nothing). -->
+    <SetProperty Id="GeoregFirewallRemove" Sequence="execute" Before="GeoregFirewallRemove"
+                 Value="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall delete rule &quot;name=georeg coordinator (from the site's NGINX)&quot;" />
+    <CustomAction Id="GeoregFirewallRemove" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- Uninstalled with AVEXCLUSIONS=1, or a first install with it rolled back: the
+         Defender exclusions it added go too. Only 1 is kept for an upgrade, so 0 does
+         not remove, at each upgrade, exclusions an administrator added since. -->
+    <SetProperty Id="GeoregDefenderRemove" Sequence="execute" Before="GeoregDefenderRemove"
+                 Value="$(var.DefenderRemove)" />
+    <CustomAction Id="GeoregDefenderRemove" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <SetProperty Id="GeoregDefenderRollback" Sequence="execute" Before="GeoregDefenderRollback"
+                 Value="$(var.DefenderRemove)" />
+    <CustomAction Id="GeoregDefenderRollback" DllEntry="WixQuietExec64" BinaryRef="Wix4UtilCA_X64"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="GeoregDefenderRollback" Before="GeoregSetup"
+              Condition="NOT REMOVE AND AVEXCLUSIONS=&quot;1&quot; AND NOT SAVED_AVEXCLUSIONS=&quot;1&quot;" />
+      <Custom Action="GeoregSetup" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="GeoregFirewallRemove" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="GeoregDefenderRemove" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND AVEXCLUSIONS=&quot;1&quot;" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

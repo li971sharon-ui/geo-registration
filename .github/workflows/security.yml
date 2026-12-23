@@ -1,0 +1,82 @@
+name: Security
+
+# SRS NFR-AUD-001 and NFR-AUD-002: secret scanning, SAST, dependency vulnerabilities,
+# licence check and an SBOM on every build. High and critical findings fail the build.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1"   # weekly, to catch new advisories against unchanged code
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0     # scan the whole history, not only the last commit
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast:
+    name: Static analysis (Semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Semgrep (ERROR severity blocks; all findings are listed in the log)
+        run: >
+          uvx semgrep scan --metrics=off
+          --config p/python --config p/security-audit --config p/secrets
+          --error --severity ERROR .
+
+  dependencies:
+    name: Dependency audit, licences and SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - name: Export runtime requirements
+        run: uv export --no-dev --no-hashes --no-emit-project --format requirements-txt > runtime-requirements.txt
+      - name: Vulnerability audit (pip-audit, OSV and PyPI advisories)
+        # CVE-2026-137940: a crash in Pillow's ImageMath, which neither georeg nor the packages
+        # it uses Pillow with call; fixed in Pillow 13.1.0, not on PyPI yet. Lior accepted it
+        # until 2027-01-22: from that day it blocks again. Remove it with the upgrade.
+        run: |
+          ignore=()
+          if [[ "$(date -u +%F)" < 2027-01-22 ]]; then
+            ignore=(--ignore-vuln CVE-2026-137940)
+          fi
+          uvx pip-audit --strict --vulnerability-service osv "${ignore[@]}" -r runtime-requirements.txt
+      - name: Licence gate
+        run: uv run python tools/check_licenses.py runtime-requirements.txt
+      - name: SBOM (CycloneDX, Syft)
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom.cdx.json
+          upload-artifact: false
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: sbom.cdx.json
+          retention-days: 90

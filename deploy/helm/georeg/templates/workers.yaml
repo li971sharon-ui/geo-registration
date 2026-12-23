@@ -1,0 +1,123 @@
+{{- /* One StatefulSet per pool: a worker's pod name is its machine name, which its token
+     names (ADR 0016). Workers reach the coordinators through the site's NGINX, as remote
+     workers do, with a token and no database login. */ -}}
+{{- if .Values.kueue.enabled }}
+{{- if not .Values.kueue.queueName }}
+{{- fail "kueue.queueName is required with Kueue: the LocalQueue in this namespace that admits the worker pools" }}
+{{- end }}
+{{- if .Values.autoscaling.enabled }}
+{{- fail "Kueue and autoscaling together: Kueue does not support scaling a StatefulSet it admits (ADR 0018); turn one off" }}
+{{- end }}
+{{- end }}
+{{- range $pool := list "gpu" "cpu" }}
+{{- $w := index $.Values.workers $pool }}
+{{- if $w.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $.Release.Name }}-worker-{{ $pool }}
+  labels:
+    {{- include "georeg.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: worker
+    georeg.io/pool: {{ $pool }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "georeg.selector" $ | nindent 4 }}
+    app.kubernetes.io/component: worker
+    georeg.io/pool: {{ $pool }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $.Release.Name }}-worker-{{ $pool }}
+  labels:
+    {{- include "georeg.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: worker
+    georeg.io/pool: {{ $pool }}
+    {{- if $.Values.kueue.enabled }}
+    kueue.x-k8s.io/queue-name: {{ $.Values.kueue.queueName | quote }}
+    {{- end }}
+spec:
+  serviceName: {{ $.Release.Name }}-worker-{{ $pool }}
+  {{- if not $.Values.autoscaling.enabled }}
+  replicas: {{ $w.replicas }}
+  {{- end }}
+  # Workers are alike: start and stop them all at once.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "georeg.selector" $ | nindent 6 }}
+      app.kubernetes.io/component: worker
+      georeg.io/pool: {{ $pool }}
+  template:
+    metadata:
+      labels:
+        {{- include "georeg.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: worker
+        georeg.io/pool: {{ $pool }}
+    spec:
+      {{- include "georeg.podCommon" $ | nindent 6 }}
+      # A worker hands back its tasks' leases when stopped; a long tile batch is let finish.
+      terminationGracePeriodSeconds: 120
+      {{- if $.Values.workers.checkAtStart }}
+      initContainers:
+        # The install checks, with the worker's own arguments (SRS NFR-OPS-012).
+        - name: check
+          image: {{ include "georeg.image" (list $ "worker") }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: [georeg, check, worker]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+          args:
+            {{- include "georeg.workerArgs" (list $ $pool) | trim | nindent 12 }}
+          terminationMessagePolicy: FallbackToLogsOnError
+          securityContext:
+            {{- include "georeg.containerSecurity" $ | nindent 12 }}
+          resources:
+            {{- toYaml $w.resources | nindent 12 }}
+          volumeMounts:
+            {{- include "georeg.workerMounts" $ | trim | nindent 12 }}
+      {{- end }}
+      containers:
+        - name: worker
+          image: {{ include "georeg.image" (list $ "worker") }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          env:
+            - {name: GEOREG_LOG_FORMAT, value: json}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+          args:
+            {{- include "georeg.workerArgs" (list $ $pool) | trim | nindent 12 }}
+          securityContext:
+            {{- include "georeg.containerSecurity" $ | nindent 12 }}
+          resources:
+            {{- toYaml $w.resources | nindent 12 }}
+          volumeMounts:
+            {{- include "georeg.workerMounts" $ | trim | nindent 12 }}
+      volumes:
+        {{- include "georeg.scratchVolumes" $ | nindent 8 }}
+        - name: tokens
+          secret:
+            secretName: {{ required "workers.tokensSecret is required" $.Values.workers.tokensSecret }}
+            defaultMode: 0444
+        {{- with $.Values.tls.caSecretName }}
+        - name: ca
+          secret:
+            secretName: {{ . }}
+            items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
+        {{- if not $.Values.workers.cacheGB }}
+        {{- include "georeg.rootVolumes" $ | trim | nindent 8 }}
+        {{- else }}
+        - name: cache
+          emptyDir:
+            sizeLimit: {{ printf "%dGi" (int (ceil (mulf $.Values.workers.cacheGB 1.1))) }}
+        {{- end }}
+      {{- include "georeg.placement" $w | nindent 6 }}
+{{- end }}
+{{- end }}

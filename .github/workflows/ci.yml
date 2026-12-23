@@ -1,0 +1,281 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_LOCKED: "1"            # fail if uv.lock is out of date with pyproject.toml
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  lint:
+    name: Lint and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - run: uv run ruff format --check .
+      - run: uv run ruff check --output-format=github .
+      - run: uv run mypy
+
+  web:
+    name: Web app
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Licence gate (shipped packages)
+        run: npm run licenses
+      - name: Vulnerability audit (shipped packages)
+        run: npm audit --omit=dev --audit-level=high
+
+  test:
+    name: Tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45  # the coverage run alone takes about 28 min on a hosted runner
+    strategy:
+      fail-fast: false
+      matrix:
+        # Processing nodes run on Linux and Windows; development runs on macOS.
+        include:
+          - { os: ubuntu-latest, python: "3.12", coverage: true }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: windows-latest, python: "3.12" }
+          - { os: macos-latest, python: "3.12" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python }}
+      - run: uv sync
+      - name: Matcher weights (cached; checksums pinned in weights.toml)
+        if: ${{ matrix.coverage }}
+        uses: actions/cache@v6
+        with:
+          path: ~/georeg-weights
+          key: weights-${{ hashFiles('src/georeg/matching/weights.toml') }}
+      - name: Fetch matcher weights
+        if: ${{ matrix.coverage }}
+        run: uv run georeg-data fetch src/georeg/matching/weights.toml --root ~/georeg-weights
+      - name: Unit tests
+        if: ${{ !matrix.coverage }}
+        env:
+          # The persistent queue's tests start the runner's PostgreSQL; on Linux a missing
+          # one fails them rather than skipping them.
+          GEOREG_REQUIRE_PG: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+        run: uv run pytest
+      - name: Unit tests with coverage
+        if: ${{ matrix.coverage }}
+        # Numba kernels run as plain Python here so coverage can trace them; the other
+        # matrix jobs test the compiled kernels. That is slow, so the tests run on every
+        # core of the runner (pytest-xdist; coverage combines the workers' data).
+        # End-to-end runs (marked e2e) spend most of their time in the kernels, which
+        # their own tests already cover: they run next, compiled, adding to the coverage.
+        env:
+          NUMBA_DISABLE_JIT: "1"
+          GEOREG_WEIGHTS: ~/georeg-weights
+          GEOREG_REQUIRE_PG: "1"
+        run: uv run pytest -n auto -m "not e2e" --cov
+      - name: End-to-end tests with coverage
+        if: ${{ matrix.coverage }}
+        env:
+          GEOREG_WEIGHTS: ~/georeg-weights
+          GEOREG_REQUIRE_PG: "1"
+        run: uv run pytest -n auto -m e2e --cov --cov-append --cov-report=json --cov-report=term
+      - name: Coverage gate (80% overall, 95% core)
+        if: ${{ matrix.coverage }}
+        run: uv run python tools/check_coverage.py coverage.json
+
+  self-hosted:
+    name: Tests on ${{ matrix.name }}
+    # Lior's own machines: the Mac's Apple GPU (MPS tests run only here). A Windows CPU
+    # VM runner joins this matrix once one is available; until then Windows CPU coverage
+    # comes from the hosted windows-latest job above. The repository is public, so these
+    # runners must never run code from a fork: only pushes and pull requests from
+    # branches of this repository reach them.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.labels }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Mac GPU (MPS)", labels: [self-hosted, macOS, ARM64] }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: uv sync
+      - name: Fetch matcher weights (kept on the runner; checksums pinned in weights.toml)
+        run: uv run georeg-data fetch src/georeg/matching/weights.toml --root ~/georeg-weights
+      - run: uv run pytest
+        env:
+          GEOREG_WEIGHTS: ~/georeg-weights
+
+  chart:
+    name: Helm chart (lint, tests, Kubernetes schemas)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - name: Lint and render the chart for an NGINX site and an OpenShift Route site
+        run: uv run pytest tests/unit/test_helm_chart.py tests/unit/test_airgap.py
+        env:
+          GEOREG_CHART_TESTS: "1"
+      - name: The air-gapped bundle (every image pinned and carried, nothing outside the site)
+        run: uv run python tools/airgap.py check
+      - name: Check the rendered resources against Kubernetes' schemas
+        run: |
+          mkdir -p rendered
+          for site in deploy/helm/georeg/ci/*.yaml; do
+            helm template georeg deploy/helm/georeg -n georeg --kube-version 1.30.0 -f "$site" \
+              --api-versions monitoring.coreos.com/v1/ServiceMonitor \
+              --api-versions keda.sh/v1alpha1/ScaledObject \
+              > "rendered/$(basename "$site")"
+          done
+          docker run --rm -v "$PWD/rendered:/rendered:ro" ghcr.io/yannh/kubeconform:v0.8.0 \
+            -summary -strict -kubernetes-version 1.30.0 \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            -skip Route /rendered
+
+  images:
+    name: Container images (random non-root user)
+    # NFR-OPS-010: both images build and run as OpenShift's restricted policy runs them.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Make room (the worker image carries PyTorch with CUDA)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Build the worker image
+        run: docker build -f packaging/container/Containerfile --target worker -t georeg-worker:ci .
+      - name: Build the coordinator image
+        run: docker build -f packaging/container/Containerfile --target coordinator -t georeg-coordinator:ci .
+      - name: Check both as a random user in group 0
+        run: |
+          python3 tools/check_image.py georeg-worker:ci --import torch --import cv2 --import rasterio
+          python3 tools/check_image.py georeg-coordinator:ci
+      - name: Install Trivy (pinned binary, checksum verified; ADR 0004)
+        env:
+          TRIVY_VERSION: "0.77.0"
+          TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        run: |
+          tar="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSfLo "$tar" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$tar"
+          echo "$TRIVY_SHA256  $tar" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin" && tar -xzf "$tar" -C "$HOME/.local/bin" trivy
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Today's date (the vulnerability database is fetched once a day)
+        id: day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ steps.day.outputs.day }}
+          restore-keys: trivy-db-
+      - name: Scan both images (high and critical with a fix available block)
+        run: |
+          status=0
+          for image in georeg-worker:ci georeg-coordinator:ci; do
+            trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+              --exit-code 1 --no-progress "$image" || status=1
+          done
+          exit "$status"
+      - name: Scan the Helm chart's settings, as an NGINX site renders it (high and critical block)
+        run: >
+          trivy config --severity HIGH,CRITICAL --exit-code 1
+          --helm-values deploy/helm/georeg/ci/ingress-values.yaml deploy/helm/georeg
+
+  offline-build:
+    name: Air-gapped image build (the build kit, no network)
+    # A site's own CI may have no internet: the build kit must carry everything
+    # the images' build fetches. The kit is made here, then the coordinator image (the
+    # same dependencies and weights as the worker's) is built with no network at all.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Make room (the kit carries PyTorch with CUDA's wheels)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: uv sync --frozen
+      - name: Make the build kit, and check it as a site would
+        run: |
+          uv run python tools/airgap.py buildkit kit
+          (cd kit && sha256sum -c --quiet SHA256SUMS)
+          du -sh kit kit/*
+      - name: The base images and the runtime base, as the site's registry would hold them
+        run: |
+          xargs -n1 docker pull < kit/base-images.txt
+          docker buildx build --load -f packaging/container/Containerfile \
+            --target runtime-base -t georeg-runtime-base:ci .
+      - name: Build the coordinator image with no network
+        run: >
+          docker buildx build --network=none --build-context offline=kit --load
+          --build-arg RUNTIME_BASE=georeg-runtime-base:ci
+          -f packaging/container/Containerfile --target coordinator
+          -t georeg-coordinator:offline .
+      - name: Check it as a random user in group 0
+        run: python3 tools/check_image.py georeg-coordinator:offline
+
+  bench-smoke:
+    name: Benchmark smoke run
+    # Shared runners are too noisy to gate on speed. This only proves every benchmark
+    # still runs; the speed gate runs on the benchmark machine (bench.yml).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - run: uv run georeg-bench run --quick --out bench-results/smoke.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench-smoke
+          path: bench-results/smoke.json
+          retention-days: 14

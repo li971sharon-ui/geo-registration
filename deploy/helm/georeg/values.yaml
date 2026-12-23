@@ -1,0 +1,226 @@
+# georeg's Helm chart (ADR 0016). Install into a namespace you name:
+#   helm install georeg deploy/helm/georeg -n <namespace> -f site-values.yaml
+# or let Argo CD render it from Git (deploy/argocd/README.md).
+# Every value marked "required" has no default: the chart refuses to render without it.
+# Nothing here points at the internet or at object storage (air-gapped sites, no S3).
+
+image:
+  # Required: the registry and path the site's pipeline pushed georeg's images to, as
+  # registry.site.example:5000/georeg (its mirror registry; the air-gapped bundle lists
+  # the images). Set per site, by the deploy pipeline's values.
+  registry: ""
+  coordinator: georeg-coordinator
+  worker: georeg-worker
+  # Empty: the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+# Required: the host name users and remote workers reach georeg by, through the site's
+# NGINX (the TLS certificate's name).
+host: ""
+
+tls:
+  # Required: the site's certificate for `host`, a kubernetes.io/tls Secret.
+  secretName: ""
+  # The site's CA (a Secret with ca.crt), when the workers' trust store does not hold it,
+  # as on an air-gapped site with its own CA.
+  caSecretName: ""
+
+# Required: the addresses or networks (10.128.0.0/14) the proxy in front connects from:
+# the NGINX controller's pods, or the OpenShift router's with the Route. The coordinator
+# refuses every other address, so nobody goes round the proxy; the network policy below
+# keeps other pods out as well.
+trustedProxies: []
+
+# How users and remote workers reach georeg: ingress (the site's NGINX Ingress) or route
+# (OpenShift's Route, only where the site has no NGINX Ingress).
+expose: ingress
+
+# How long a quiet connection is kept: jobs stream progress over WebSockets and
+# server-sent events for hours.
+proxyTimeoutSeconds: 86400
+
+ingress:
+  className: nginx
+  # The namespace the NGINX controller runs in, for the network policy.
+  controllerNamespace: ingress-nginx
+  # Uploads (mission images and GCP files) can be large; 0 means no limit.
+  maxBodySize: "0"
+  annotations: {}
+
+# With expose: route, one edge Route for the web app and the API, and a passthrough Route
+# for the workers' gRPC on its own host, where the coordinator serves TLS itself.
+route:
+  # Required with the Route: the host remote workers reach the gRPC port by.
+  grpcHost: ""
+  # Required with the Route: a kubernetes.io/tls Secret whose certificate names grpcHost.
+  grpcTlsSecretName: ""
+
+signIn:
+  # Sign-in is required to listen beyond the pod. One or both:
+  # A Secret whose key ad.json holds the AD settings (georeg.coordinator.ldap).
+  adConfigSecret: ""
+  # A Secret whose key admin-password holds the hash `georeg admin-password` wrote.
+  adminPasswordSecret: ""
+
+# Required: a Secret whose key secret.key holds the key that seals saved map-service
+# passwords (64 hex digits: python3 -c "import secrets; print(secrets.token_hex(32))").
+# Every coordinator shares it; keep a copy outside the cluster and its backups.
+secretKeySecret: ""
+
+coordinator:
+  # Every coordinator serves; one leads the watch and delivery loops, the others take over
+  # within seconds (ADR 0013).
+  replicas: 2
+  # The map uses no online basemap (air-gapped).
+  noBasemap: true
+  # More `georeg serve` arguments, as ["--match-batches", "4"].
+  extraArgs: []
+  resources:
+    requests: {cpu: "1", memory: 4Gi}
+    limits: {memory: 8Gi}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+database:
+  # The queue's schema, as `georeg serve --schema` (the same default).
+  schema: georeg_jobs
+  # PostgreSQL inside the cluster, run by the CloudNativePG operator (installed beforehand,
+  # from the air-gapped bundle): the plan's default (question 1).
+  cloudnativepg:
+    enabled: true
+    instances: 3
+    # Empty: the operator's default PostgreSQL image (mirrored with the bundle).
+    imageName: ""
+    # Each PostgreSQL pod's (and the operator's initdb and join jobs'): every pod declares
+    # a memory limit, as clusters with a LimitRange or quota require; no CPU limit.
+    resources:
+      requests: {cpu: "1", memory: 2Gi}
+      limits: {memory: 4Gi}
+    storage:
+      size: 50Gi
+      storageClass: ""
+    # Backups as volume snapshots (no object storage). Needs a CSI driver with snapshots.
+    snapshots:
+      enabled: false
+      className: ""
+      schedule: "0 30 1 * * *"
+  # A PostgreSQL outside the cluster (the Linux Patroni cluster, ADR 0013), when
+  # cloudnativepg is off.
+  external:
+    host: ""
+    port: 5432
+    name: georeg
+    user: georeg
+    # A Secret whose key password holds the user's password.
+    passwordSecret: ""
+
+# Required: the storage roots missions name files under (`--root NAME=FOLDER`), mounted at
+# /mnt/NAME in the coordinators, and in the workers unless they fetch (workers.cacheGB). Each is an existing claim, as an NFS share's
+# PersistentVolume (ReadWriteMany); OpenShift's restricted policy allows no NFS mount in
+# the pod itself.
+#   - {name: inputs, claimName: georeg-inputs}
+#   - {name: height, claimName: georeg-height, readOnly: true}
+roots: []
+
+workers:
+  # A Secret holding one worker token per worker pod, under the pod's name
+  # (<release>-worker-gpu-0 ...): an administrator issues each (POST /admin/worker-tokens).
+  tokensSecret: ""
+  # 0: workers mount the roots as the coordinators do. More: workers that cannot mount the
+  # share fetch their inputs from the coordinators into a cache this large, per pod
+  # (ADR 0011).
+  cacheGB: 0
+  # Empty: https://<host> (or https://<route.grpcHost>). Give one when the proxy is on
+  # another port, as https://georeg.site.example:8443.
+  coordinatorUrl: ""
+  # Each worker pod first runs the install checks (georeg check, SRS NFR-OPS-012) in an
+  # init container: the coordinator's address and the pod's token, the GPU's driver, the
+  # roots. A failed check keeps the pod from starting; `oc logs <pod> -c check` names
+  # what to fix.
+  checkAtStart: true
+  gpu:
+    enabled: true
+    replicas: 1
+    # nvidia.com/gpu: the GPUs per pod; each gets a worker of its own (ADR 0012).
+    resources:
+      requests: {cpu: "4", memory: 16Gi}
+      limits: {memory: 32Gi, nvidia.com/gpu: 1}
+    nodeSelector: {}
+    tolerations:
+      - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+    affinity: {}
+  cpu:
+    enabled: true
+    replicas: 2
+    resources:
+      requests: {cpu: "8", memory: 16Gi}
+      limits: {memory: 32Gi}
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
+# Optional, where the cluster already runs Kueue (Lior, 15 Dec): Kueue admits each worker
+# pool within the cluster's quota (its StatefulSet integration on). georeg still orders the
+# jobs itself. Kueue cannot scale what it admits, so not with autoscaling.
+kueue:
+  enabled: false
+  # Required with Kueue: the LocalQueue in this namespace.
+  queueName: ""
+
+# KEDA (OpenShift's Custom Metrics Autoscaler) scales each worker pool on its queue depth
+# (ADR 0018): the ready and leased tasks of running jobs for that pool's resource, read
+# from Prometheus, down to no pods while there is nothing to do. Needs the metrics, and
+# KEDA in the cluster. Each pod a pool may reach needs its worker token first (NOTES).
+# Turning it on for running pools: KEDA takes over their replicas, which the upgrade first
+# sets back to 1 for up to a polling interval (pods stopped hand their tasks back).
+autoscaling:
+  enabled: false
+  prometheus:
+    # OpenShift's Thanos Querier for user workloads (its tenancy port, scoped to this
+    # namespace).
+    serverAddress: https://thanos-querier.openshift-monitoring.svc.cluster.local:9092
+    # openshift: the chart makes a service account that may read this namespace's
+    # metrics, and a TriggerAuthentication with its token. none: no authentication.
+    # Anything else: the name of a TriggerAuthentication of your own.
+    authentication: openshift
+    # How KEDA presents it: bearer (OpenShift's), basic or tls for a site's own.
+    authModes: bearer
+  pollingSeconds: 30
+  # How long a pool keeps its pods once its queue is empty.
+  cooldownSeconds: 600
+  # tasksPerPod: the queued and running tasks one pod is meant to take (defaults to be
+  # measured on the site's machines).
+  gpu: {minReplicas: 0, maxReplicas: 4, tasksPerPod: 2}
+  cpu: {minReplicas: 0, maxReplicas: 4, tasksPerPod: 4}
+
+# Prometheus metrics from the coordinators (ADR 0017), on their own port.
+metrics:
+  enabled: true
+  # Required with the metrics: the addresses or networks Prometheus scrapes from (on
+  # OpenShift, the user-workload monitoring pods' network).
+  allow: []
+  # A ServiceMonitor for the Prometheus operator (OpenShift's user-workload monitoring),
+  # where the cluster has the operator's resources.
+  serviceMonitor: true
+  # The namespace label of the Prometheus pods, for the network policy (OpenShift's
+  # monitoring by default; the namespace's name elsewhere, as
+  # kubernetes.io/metadata.name: monitoring).
+  namespaceSelector:
+    network.openshift.io/policy-group: monitoring
+
+networkPolicy:
+  # Only the NGINX controller reaches the coordinators' web port; workers reach it through
+  # NGINX too.
+  enabled: true
+  # More peers allowed in, as an NGINX controller on the host network:
+  #   - ipBlock: {cidr: 10.0.0.0/24}
+  extraFrom: []
+
+# The `helm test` pod (Argo CD does not run it): one HTTPS request to /health.
+helmTest:
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}
